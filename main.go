@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
@@ -11,20 +12,22 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 // ---------- metrics ----------
 
 var (
-	metricEvals      atomic.Int64
-	metricAllowed    atomic.Int64
-	metricDenied     atomic.Int64
-	metricRedacted   atomic.Int64
-	metricApproval   atomic.Int64
-	metricHTTPReqs   atomic.Int64
+	metricEvals    atomic.Int64
+	metricAllowed  atomic.Int64
+	metricDenied   atomic.Int64
+	metricRedacted atomic.Int64
+	metricApproval atomic.Int64
+	metricHTTPReqs atomic.Int64
 )
 
 // ---------- main ----------
@@ -313,7 +316,33 @@ func cmdServe() {
 
 	log.Printf("mcp-firewall serving on %s (default_action=%s, servers=%d)",
 		addr, policy.DefaultAction, len(policy.Servers))
-	log.Fatal(http.ListenAndServe(addr, mux))
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down mcp-firewall...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("server shutdown error: %v", err)
+	}
+	log.Println("mcp-firewall stopped")
 }
 
 func cmdEvaluate() {
