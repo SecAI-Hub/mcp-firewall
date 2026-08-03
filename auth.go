@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -213,7 +214,7 @@ func inspectTrustedCredentialPath(path string, forbiddenFileMode os.FileMode, ef
 			return nil, fmt.Errorf("%s must not be a symbolic link", cursor)
 		}
 		owner, ok := credentialOwnerUID(info)
-		if !ok || (owner != 0 && owner != int64(effectiveUID)) {
+		if !ok || (owner != "0" && owner != strconv.Itoa(effectiveUID)) {
 			return nil, fmt.Errorf("%s must be owned by root or effective uid %d", cursor, effectiveUID)
 		}
 		if file {
@@ -223,7 +224,7 @@ func inspectTrustedCredentialPath(path string, forbiddenFileMode os.FileMode, ef
 			if info.Mode().Perm()&forbiddenFileMode != 0 {
 				return nil, fmt.Errorf("%s has unsafe permissions", cursor)
 			}
-			if credentialFileLinkCount(info) != 1 {
+			if !credentialFileHasSingleLink(info) {
 				return nil, fmt.Errorf("%s must have exactly one hard link", cursor)
 			}
 		} else {
@@ -243,38 +244,41 @@ func inspectTrustedCredentialPath(path string, forbiddenFileMode os.FileMode, ef
 	return identities, nil
 }
 
-func credentialStatField(info os.FileInfo, name string) (int64, bool) {
+func credentialStatField(info os.FileInfo, name string) (string, bool) {
 	value := reflect.ValueOf(info.Sys())
 	if !value.IsValid() {
-		return 0, false
+		return "", false
 	}
 	if value.Kind() == reflect.Pointer {
 		value = value.Elem()
 	}
 	if !value.IsValid() || value.Kind() != reflect.Struct {
-		return 0, false
+		return "", false
 	}
 	field := value.FieldByName(name)
 	if !field.IsValid() {
-		return 0, false
+		return "", false
 	}
 	switch field.Kind() {
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int64(field.Uint()), true
+		return strconv.FormatUint(field.Uint(), 10), true
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return field.Int(), true
+		if field.Int() < 0 {
+			return "", false
+		}
+		return strconv.FormatInt(field.Int(), 10), true
 	default:
-		return 0, false
+		return "", false
 	}
 }
 
-func credentialOwnerUID(info os.FileInfo) (int64, bool) {
+func credentialOwnerUID(info os.FileInfo) (string, bool) {
 	return credentialStatField(info, "Uid")
 }
 
-func credentialFileLinkCount(info os.FileInfo) int64 {
-	links, _ := credentialStatField(info, "Nlink")
-	return links
+func credentialFileHasSingleLink(info os.FileInfo) bool {
+	links, ok := credentialStatField(info, "Nlink")
+	return ok && links == "1"
 }
 
 func roleMap(roles ...gatewayRole) map[gatewayRole]struct{} {
