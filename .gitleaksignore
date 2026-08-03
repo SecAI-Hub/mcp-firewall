@@ -1,0 +1,5 @@
+# Synthetic high-entropy API-key strings in redaction regression tests from the
+# repository's initial commit. Narrow fingerprint ignores keep history scanning
+# enabled without suppressing future findings in the same file.
+cfd20d5c0cc5c375565ddae89df00bd4b8c282a9:main_test.go:generic-api-key:429
+cfd20d5c0cc5c375565ddae89df00bd4b8c282a9:main_test.go:generic-api-key:454

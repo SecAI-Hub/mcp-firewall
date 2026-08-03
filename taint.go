@@ -8,20 +8,27 @@ import (
 // TaintEntry records the origin of a taint label.
 type TaintEntry struct {
 	Label     string    `json:"label"`
-	Source    string    `json:"source"`    // e.g. "server/tool"
+	Source    string    `json:"source"` // e.g. "server/tool"
 	AppliedAt time.Time `json:"applied_at"`
 }
 
 // TaintState tracks taint labels per session.
 type TaintState struct {
-	mu       sync.Mutex
-	sessions map[string][]TaintEntry
+	mu          sync.Mutex
+	sessions    map[string][]TaintEntry
+	lastSeen    map[string]time.Time
+	lastPrune   time.Time
+	maxSessions int
+	ttl         time.Duration
 }
 
 // NewTaintState creates an empty taint tracker.
 func NewTaintState() *TaintState {
 	return &TaintState{
-		sessions: make(map[string][]TaintEntry),
+		sessions:    make(map[string][]TaintEntry),
+		lastSeen:    make(map[string]time.Time),
+		maxSessions: 10_000,
+		ttl:         24 * time.Hour,
 	}
 }
 
@@ -29,6 +36,12 @@ func NewTaintState() *TaintState {
 func (ts *TaintState) Add(sessionID, label, source string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	now := time.Now()
+	ts.pruneLocked(now)
+	if _, exists := ts.sessions[sessionID]; !exists && len(ts.sessions) >= ts.maxSessions {
+		ts.evictOldestLocked()
+	}
+	ts.lastSeen[sessionID] = now
 
 	// Don't add duplicate labels
 	for _, e := range ts.sessions[sessionID] {
@@ -40,7 +53,7 @@ func (ts *TaintState) Add(sessionID, label, source string) {
 	ts.sessions[sessionID] = append(ts.sessions[sessionID], TaintEntry{
 		Label:     label,
 		Source:    source,
-		AppliedAt: time.Now(),
+		AppliedAt: now,
 	})
 }
 
@@ -48,6 +61,11 @@ func (ts *TaintState) Add(sessionID, label, source string) {
 func (ts *TaintState) Labels(sessionID string) []string {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	now := time.Now()
+	ts.expireSessionLocked(sessionID, now)
+	if _, ok := ts.sessions[sessionID]; ok {
+		ts.lastSeen[sessionID] = now
+	}
 
 	entries := ts.sessions[sessionID]
 	if len(entries) == 0 {
@@ -65,6 +83,11 @@ func (ts *TaintState) Labels(sessionID string) []string {
 func (ts *TaintState) Entries(sessionID string) []TaintEntry {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	now := time.Now()
+	ts.expireSessionLocked(sessionID, now)
+	if _, ok := ts.sessions[sessionID]; ok {
+		ts.lastSeen[sessionID] = now
+	}
 
 	entries := ts.sessions[sessionID]
 	out := make([]TaintEntry, len(entries))
@@ -77,12 +100,18 @@ func (ts *TaintState) Clear(sessionID string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	delete(ts.sessions, sessionID)
+	delete(ts.lastSeen, sessionID)
 }
 
 // HasTaint checks if a session has a specific taint label.
 func (ts *TaintState) HasTaint(sessionID, label string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	now := time.Now()
+	ts.expireSessionLocked(sessionID, now)
+	if _, ok := ts.sessions[sessionID]; ok {
+		ts.lastSeen[sessionID] = now
+	}
 
 	for _, e := range ts.sessions[sessionID] {
 		if e.Label == label {
@@ -90,4 +119,39 @@ func (ts *TaintState) HasTaint(sessionID, label string) bool {
 		}
 	}
 	return false
+}
+
+func (ts *TaintState) expireSessionLocked(sessionID string, now time.Time) {
+	if seen, ok := ts.lastSeen[sessionID]; ok && now.Sub(seen) > ts.ttl {
+		delete(ts.sessions, sessionID)
+		delete(ts.lastSeen, sessionID)
+	}
+}
+
+func (ts *TaintState) pruneLocked(now time.Time) {
+	if !ts.lastPrune.IsZero() && now.Sub(ts.lastPrune) < time.Minute {
+		return
+	}
+	for sessionID, seen := range ts.lastSeen {
+		if now.Sub(seen) > ts.ttl {
+			delete(ts.sessions, sessionID)
+			delete(ts.lastSeen, sessionID)
+		}
+	}
+	ts.lastPrune = now
+}
+
+func (ts *TaintState) evictOldestLocked() {
+	var oldestID string
+	var oldest time.Time
+	for sessionID, seen := range ts.lastSeen {
+		if oldestID == "" || seen.Before(oldest) {
+			oldestID = sessionID
+			oldest = seen
+		}
+	}
+	if oldestID != "" {
+		delete(ts.sessions, oldestID)
+		delete(ts.lastSeen, oldestID)
+	}
 }

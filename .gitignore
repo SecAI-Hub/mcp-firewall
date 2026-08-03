@@ -1,0 +1,31 @@
+# Binaries and release output
+mcp-firewall
+mcp-firewall.exe
+dist/
+coverage.out
+
+# Local credentials and state
+.local/
+.env
+.env.*
+!.env.example
+*.key
+*.pub
+*.pem
+*.token
+*.p12
+*.pfx
+secrets/
+credentials/
+*.jsonl
+*.db
+*.sqlite
+*.sqlite3
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

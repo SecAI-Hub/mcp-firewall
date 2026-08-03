@@ -1,13 +1,26 @@
-FROM golang:1.23-alpine@sha256:ef18ee7117463ac1055f5a370ed18b8750f01589f13ea0b48a1c3c025e611b02 AS build
+FROM docker.io/library/golang:1.26.5-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 AS build
 WORKDIR /src
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /mcp-firewall .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mcp-firewall .
 
-FROM alpine:3.20@sha256:1e42bbe2508154c9126d48c2b8a75420c3544343bf86fd041fb7527e017a4b4a
-RUN apk add --no-cache ca-certificates
-COPY --from=build /mcp-firewall /usr/local/bin/mcp-firewall
+FROM docker.io/library/alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+LABEL org.opencontainers.image.source="https://github.com/SecAI-Hub/mcp-firewall" \
+      org.opencontainers.image.licenses="Apache-2.0"
+RUN mkdir -p /etc/ssl/certs /etc/mcp-firewall /var/lib/secure-ai/mcp-firewall && \
+    chown 65534:65534 /etc/mcp-firewall /var/lib/secure-ai/mcp-firewall && \
+    chmod 0755 /etc/mcp-firewall && \
+    chmod 0750 /var/lib/secure-ai/mcp-firewall
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=65534:65534 policies/default-policy.yaml /etc/mcp-firewall/policy.yaml
+COPY --from=build /out/mcp-firewall /usr/local/bin/mcp-firewall
+ENV MCP_FIREWALL_POLICY=/etc/mcp-firewall/policy.yaml \
+    BIND_ADDR=0.0.0.0:8510 \
+    ALLOW_REMOTE_BIND=true
 USER 65534:65534
 EXPOSE 8510
-ENTRYPOINT ["mcp-firewall"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=5 \
+  CMD wget -q -T 3 -O - http://127.0.0.1:8510/health >/dev/null || exit 1
+ENTRYPOINT ["/usr/local/bin/mcp-firewall"]
+CMD ["serve"]
