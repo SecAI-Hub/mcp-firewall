@@ -11,7 +11,7 @@ A local-first, default-deny policy gateway for Model Context Protocol operations
 - Configured MCP server fingerprints must match the fingerprint asserted by the trusted transport integration.
 - Filesystem restrictions canonicalize existing path prefixes and reject traversal, prefix lookalikes, symlink escapes, non-absolute paths, null bytes, and Unicode separator confusables.
 - Sessions are unpredictable, server-issued, server-bound, call-bounded, and expiring. Caller-chosen identifiers are not accepted by the HTTP execution flow.
-- Taint state is session-scoped, bounded, and expires after inactivity; evaluation only declares prospective taint, while a successful authenticated completion applies it.
+- Taint follows the authenticated identity across connections, is reserved durably before allow, and is recovered after restart. Capacity exhaustion denies further evaluations.
 - Audit events resume and validate their SHA-256 chain at startup, are synced after each write, recheck path identity/mode/link count/size at runtime, and apply bounded default redaction at the log boundary.
 - Ed25519 decision receipts are short-lived and bind a random nonce, audience, key ID, policy digest, request digest, durable audit decision, and batch position. Completion consumes each nonce once, and unexpired consumed-nonce hashes are recovered from the validated audit chain after restart.
 - The daemon binds to loopback by default. Remote binding requires `ALLOW_REMOTE_BIND=true` and should only be used behind an authenticated TLS/mTLS proxy.
@@ -26,7 +26,7 @@ go test -race ./...
 go vet ./...
 ```
 
-Go 1.25 or newer is required. CI uses Go 1.26.5.
+Go 1.26.8 or newer is required. CI and container builds use Go 1.27.1.
 
 ## Local setup
 
@@ -93,10 +93,11 @@ authenticated session/evaluate/completion HTTP flow.
 | `/v1/evaluate`, `/v1/evaluate/batch` | POST | `evaluator` | Evaluate bounded MCP requests |
 | `/v1/sessions` | POST | `evaluator` | Issue an unpredictable server-bound session |
 | `/v1/sessions/{session}` | DELETE | `administrator` | Revoke a session |
-| `/v1/executions/complete` | POST | `evaluator` + session token | Consume a receipt and apply successful-call taint |
+| `/ready` | GET | Any configured credential | Check audit and security-context readiness |
+| `/v1/executions/complete` | POST | `evaluator` + session token | Record an execution outcome and consume its receipt |
 | `/v1/servers`, `/v1/policy` | GET | `observer` | Return non-secret configuration metadata |
-| `/v1/taint/{session}` | GET | `observer` | Inspect session taint |
-| `/v1/taint/{session}` | DELETE | `administrator` | Clear session taint |
+| `/v1/taint/{session}` | GET | `observer` | Inspect the authenticated identity's taint (the session is not an authority) |
+| `/v1/taint/{session}` | DELETE | `administrator` | Returns 409; live security contexts cannot be cleared |
 | `/v1/audit`, `/v1/audit/verify`, `/v1/metrics` | GET | `observer` | Inspect redacted operational state |
 | `/v1/reload` | POST | `administrator` | Atomically swap to a validated policy |
 
@@ -106,10 +107,33 @@ element is evaluated, so an invalid later binding cannot partially debit earlier
 Once evaluation starts, those policy-evaluation allowances are not refunded if a later
 durable audit write fails; this prevents using failures to bypass call limits.
 
-Execution completion first reserves the receipt nonce, then durably appends the completion
-event. Only after that append succeeds is the nonce committed and successful-call taint
-applied. A failed audit append releases the reservation, so the same unexpired receipt can
-be retried after audit service recovery/restart; concurrent or completed replays remain denied.
+Each authenticated evaluator identity has one monotonic security context shared by all
+its server sessions. An allowed operation durably reserves its output taint before returning
+a decision, so concurrent, failed, disconnected, or unreported operations cannot create a
+clean window. Reconnecting and restarting retain these labels. Configure distinct trusted
+credential identities for conversations that require isolation; a shared evaluator token
+deliberately shares taint. Only trusted provisioning can introduce a new context. Existing
+unattributed evaluation labels are conservatively recovered into every context.
+
+Version 2 receipts bind the authenticated identity and the binding token's SHA-256 digest.
+The executor must check the exact request digest, audience, policy, expiration, signature,
+and action before executing. Completion only records an outcome; it does not authorize a
+second execution. Completion evidence is retained in a separate bounded 11-minute index,
+recovered from the journal, independent of the 1,000-entry display cache. A failed audit
+append releases the nonce reservation for retry. Unexpired completion survives restart
+with the original token; completed replays remain denied after restart. Version 1 receipts
+must be drained before upgrading; they are rejected by the new verifier.
+
+Audit storage retains action, policy digest, principal, static taint labels, and opaque
+identifier fingerprints. Argument names/values, free-form details, reasons, and evidence
+are omitted; raw payloads and queryable hashes of argument values are not stored. The
+journal admits only one writer and stops authorizing at its capacity or on I/O failure.
+The unkeyed hash chain still requires an external authenticated anchor to detect a hostile
+rewrite or rollback; it is not an immutable store.
+
+Signing credentials accept either a base64 Ed25519 private key or a canonical 64-character
+hexadecimal seed. Keep the credential mode 0600 and deliver it through systemd credentials
+or a private container mount. No key material is accepted through request bodies.
 Executors can reproduce `request_digest` with `ComputeRequestDigest`: it is SHA-256 over
 the domain `mcp-firewall/request/v1\0` followed by Go's deterministic JSON encoding of
 server, asserted server fingerprint, method, tool, resource, string arguments, session ID,
@@ -178,9 +202,9 @@ that value to be redacted in decision metadata even when global pattern redactio
 - Keep the listener on loopback or place it behind TLS/mTLS with strict client authentication.
 - Mount policy and credentials read-only and the audit directory read-write.
 - Run with a read-only root filesystem, all capabilities dropped, no-new-privileges, PID/memory/CPU limits, and the supplied seccomp or systemd policy.
-- Restrict the isolated administrative credential to operators; it cannot evaluate or observe and is required only for policy reload, session revocation, and taint deletion.
-- Execute only an `allow` decision for the exact request digest, then call `/v1/executions/complete` once. Never apply prospective taint merely because an evaluation succeeded.
-- Rotate or archive the audit log before its 256 MiB hard cap; startup and every append reject path replacement, links, or non-0600 permissions.
+- Restrict the isolated administrative credential to operators; it cannot evaluate or observe and is required for policy reload and session revocation. Live taint deletion is refused.
+- Execute only an `allow` decision for the exact request digest, then call `/v1/executions/complete` once. The gateway already reserves output taint before returning allow; failure or missing completion does not declassify the context.
+- Preserve the audit journal's durable taint and receipt-replay history. At its 256 MiB hard cap the service stops authorizing; no truncation, rotation, or reset procedure is implemented or approved. Startup and every append reject path replacement, links, or non-0600 permissions.
 - Monitor denied decisions, audit failures, and rate-limit denials.
 - Back up audit logs and public signing keys; protect private signing keys separately.
 - Pin and verify release checksums, Sigstore signatures, provenance, and container digests.

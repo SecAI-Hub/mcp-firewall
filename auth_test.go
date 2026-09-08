@@ -220,7 +220,7 @@ func TestProductionMuxEnforcesFullRoleMatrix(t *testing.T) {
 	}
 	completionDecision := runtimeState.Load().engine.Evaluate(completionRequest, NewTaintState())
 	auditRequest := sanitizeRequestForAudit(completionRequest)
-	auditEntry, err := auditLog.RecordContext("evaluate", &completionDecision, &auditRequest, "", AuditContext{PolicyDigest: digest})
+	auditEntry, err := auditLog.RecordContext("evaluate", &completionDecision, &auditRequest, "", AuditContext{PolicyDigest: digest, Identity: "runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestProductionMuxEnforcesFullRoleMatrix(t *testing.T) {
 		{"audit-verify", http.MethodGet, "/v1/audit/verify", "", roleObserver, http.StatusOK},
 		{"metrics", http.MethodGet, "/v1/metrics", "", roleObserver, http.StatusOK},
 		{"session-revoke", http.MethodDelete, "/v1/sessions/session", "", roleAdministrator, http.StatusOK},
-		{"taint-clear", http.MethodDelete, "/v1/taint/session", "", roleAdministrator, http.StatusOK},
+		{"taint-clear", http.MethodDelete, "/v1/taint/session", "", roleAdministrator, http.StatusConflict},
 		{"reload", http.MethodPost, "/v1/reload", "", roleAdministrator, http.StatusOK},
 	}
 	roles := []gatewayRole{roleEvaluator, roleObserver, roleAdministrator}

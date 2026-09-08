@@ -125,6 +125,9 @@ type DaemonConfig struct {
 
 // EvalRequest is an MCP operation submitted for policy evaluation.
 type EvalRequest struct {
+	// Only the authenticated HTTP boundary supplies this scope. It cannot be
+	// selected in JSON, reset by reconnecting, or changed by switching servers.
+	taintContext      string
 	Server            string            `json:"server"`
 	ServerFingerprint string            `json:"server_fingerprint,omitempty"`
 	Method            string            `json:"method"` // tools/call, resources/read, etc.
@@ -206,7 +209,16 @@ func (pe *PolicyEngine) Evaluate(req EvalRequest, taintState *TaintState) Decisi
 		return d
 	}
 
-	activeTaint := taintState.Labels(req.SessionID)
+	if !taintState.Available() {
+		d.Action, d.Rule, d.Reason = "deny", "builtin:taint-unavailable", "security context capacity exhausted"
+		return d
+	}
+	contextID := req.SessionID
+	if req.taintContext != "" {
+		contextID = req.taintContext
+	}
+	activeTaint := taintState.Labels(contextID)
+	activeTaint = append(activeTaint, taintState.Labels(legacyTaintContext)...)
 	d.TaintActive = activeTaint
 
 	// A global deny is terminal. A global require-approval rule is only a
@@ -814,10 +826,20 @@ func checkPathRestrictions(allowed []string, args map[string]string) string {
 }
 
 func canonicalPolicyPath(raw string) (string, error) {
-	if raw == "" || strings.ContainsRune(raw, 0) || !filepath.IsAbs(raw) {
+	if raw == "" || len(raw) > 4096 || strings.ContainsRune(raw, '\\') || !filepath.IsAbs(raw) {
 		return "", fmt.Errorf("path must be absolute")
 	}
+	// Cleaning before resolving links changes the meaning of link/../file.
+	// A policy decision must not reinterpret that ambiguous executor input.
+	for _, component := range strings.Split(raw, "/") {
+		if component == ".." {
+			return "", fmt.Errorf("parent traversal is not allowed")
+		}
+	}
 	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", fmt.Errorf("control character in path")
+		}
 		switch r {
 		case '\u2044', '\u2215', '\u2216', '\u29f8', '\uff0e', '\uff0f', '\uff3c', '\ufffd':
 			return "", fmt.Errorf("unicode path confusable")
@@ -839,6 +861,9 @@ func canonicalPolicyPath(raw string) (string, error) {
 		}
 		if !os.IsNotExist(err) {
 			return "", err
+		}
+		if info, lstatErr := os.Lstat(cursor); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("dangling symbolic link in path")
 		}
 		parent := filepath.Dir(cursor)
 		if parent == cursor {

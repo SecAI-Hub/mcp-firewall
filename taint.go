@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,6 +21,7 @@ type TaintState struct {
 	lastPrune   time.Time
 	maxSessions int
 	ttl         time.Duration
+	unavailable bool
 }
 
 // NewTaintState creates an empty taint tracker.
@@ -33,21 +35,26 @@ func NewTaintState() *TaintState {
 }
 
 // Add applies a taint label to a session.
-func (ts *TaintState) Add(sessionID, label, source string) {
+func (ts *TaintState) Add(sessionID, label, source string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	now := time.Now()
 	ts.pruneLocked(now)
 	if _, exists := ts.sessions[sessionID]; !exists && len(ts.sessions) >= ts.maxSessions {
-		ts.evictOldestLocked()
+		ts.unavailable = true
+		return false
 	}
 	ts.lastSeen[sessionID] = now
 
 	// Don't add duplicate labels
 	for _, e := range ts.sessions[sessionID] {
 		if e.Label == label {
-			return
+			return true
 		}
+	}
+	if len(ts.sessions[sessionID]) >= 128 {
+		ts.unavailable = true
+		return false
 	}
 
 	ts.sessions[sessionID] = append(ts.sessions[sessionID], TaintEntry{
@@ -55,6 +62,17 @@ func (ts *TaintState) Add(sessionID, label, source string) {
 		Source:    source,
 		AppliedAt: now,
 	})
+	return true
+}
+
+const legacyTaintContext = "principal:legacy-unattributed"
+
+func principalTaintContext(identity string) string { return "principal:" + identity }
+
+func (ts *TaintState) Available() bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return !ts.unavailable
 }
 
 // Labels returns the active taint label names for a session.
@@ -122,6 +140,9 @@ func (ts *TaintState) HasTaint(sessionID, label string) bool {
 }
 
 func (ts *TaintState) expireSessionLocked(sessionID string, now time.Time) {
+	if strings.HasPrefix(sessionID, "principal:") {
+		return
+	}
 	if seen, ok := ts.lastSeen[sessionID]; ok && now.Sub(seen) > ts.ttl {
 		delete(ts.sessions, sessionID)
 		delete(ts.lastSeen, sessionID)
@@ -133,6 +154,9 @@ func (ts *TaintState) pruneLocked(now time.Time) {
 		return
 	}
 	for sessionID, seen := range ts.lastSeen {
+		if strings.HasPrefix(sessionID, "principal:") {
+			continue
+		}
 		if now.Sub(seen) > ts.ttl {
 			delete(ts.sessions, sessionID)
 			delete(ts.lastSeen, sessionID)

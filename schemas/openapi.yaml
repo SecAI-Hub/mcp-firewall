@@ -134,7 +134,7 @@ paths:
   /v1/executions/complete:
     post:
       x-required-role: evaluator
-      summary: Consume a one-time receipt and propagate taint after execution
+      summary: Record the outcome of an identity-bound operation
       requestBody:
         required: true
         content:
@@ -209,9 +209,9 @@ paths:
         schema: {type: string, minLength: 1, maxLength: 256}
     get:
       x-required-role: observer
-      summary: Get current session taint
+      summary: Get the authenticated identity's taint across its server sessions
       responses:
-        "200": {description: Session taint entries}
+        "200": {description: Authenticated identity taint entries}
         "400": {description: Invalid session identifier}
         "401": {description: Missing or invalid credential}
         "403": {description: Authenticated credential lacks observer role}
@@ -219,9 +219,9 @@ paths:
     delete:
       x-required-role: administrator
       security: [{adminAuth: []}]
-      summary: Clear current session taint
+      summary: Refuse clearing a live security context
       responses:
-        "200": {description: Session taint cleared}
+        "409": {description: Monotonic context cannot be cleared; provision a distinct trusted identity}
         "400": {description: Invalid session identifier}
         "401": {description: Missing or invalid credential}
         "403": {description: Administrative credential required}
@@ -333,9 +333,11 @@ components:
     DecisionReceipt:
       type: object
       additionalProperties: false
-      required: [version, decision, request_digest, issued_at, expires_at, nonce, audience, key_id, policy_digest, audit_sequence, audit_hash, batch_index, batch_size, hash, signature]
+      required: [version, decision, request_digest, session_token_hash, issued_at, expires_at, nonce, audience, key_id, policy_digest, audit_sequence, audit_hash, batch_index, batch_size, hash, signature]
       properties:
-        version: {type: integer, enum: [1]}
+        version: {type: integer, enum: [2]}
+        identity: {type: string, maxLength: 128}
+        session_token_hash: {type: string, pattern: "^sha256:[a-f0-9]{64}$"}
         decision: {$ref: "#/components/schemas/Decision"}
         request_digest: {type: string, pattern: "^sha256:[a-f0-9]{64}$"}
         issued_at: {type: string, format: date-time}

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -122,7 +123,13 @@ func loadSigningKey(configuredPath string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read signing key: %w", err)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	keyText := strings.TrimSpace(string(data))
+	// Native appliances provision canonical 256-bit seeds alongside other
+	// credentials. The existing base64 private-key format remains supported.
+	if seed, err := hex.DecodeString(keyText); err == nil && len(seed) == ed25519.SeedSize {
+		return ed25519.NewKeyFromSeed(seed), nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(keyText)
 	if err != nil || len(decoded) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("signing key is not a valid Ed25519 private key")
 	}
@@ -205,6 +212,9 @@ func cmdServe() {
 		log.Fatalf("failed to init audit log: %v", err)
 	}
 	defer auditLog.Close()
+	if err := auditLog.RestoreTaint(taintState); err != nil {
+		log.Fatalf("security context recovery failed: %v", err)
+	}
 	if receiptVerifier != nil {
 		if err := receiptVerifier.SeedConsumed(auditLog.ConsumedReceipts()); err != nil {
 			log.Fatalf("receipt replay recovery failed: %v", err)
@@ -257,6 +267,20 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 	}
 
 	mux := http.NewServeMux()
+	// A decision and its conservative taint reservation form one transaction.
+	// This also prevents parallel batches from evaluating against clean context.
+	var evaluationMu sync.Mutex
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !auditLog.Ready() || !taintState.Available() {
+			http.Error(w, `{"status":"unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		writeJSONResponse(w, map[string]string{"status": "ready"})
+	})
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		metricHTTPReqs.Add(1)
@@ -293,6 +317,9 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 			http.Error(w, `{"error":"invalid or expired session binding"}`, http.StatusUnauthorized)
 			return
 		}
+		evaluationMu.Lock()
+		defer evaluationMu.Unlock()
+		req.taintContext = principalTaintContext(authenticatedIdentity(r))
 		policyTxnMu.RLock()
 		defer policyTxnMu.RUnlock()
 		state := runtime.Load()
@@ -310,6 +337,10 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 
 		resp := map[string]interface{}{
 			"decision": decision,
+		}
+		if !reserveDecisionTaint(taintState, authenticatedIdentity(r), decision) {
+			http.Error(w, `{"error":"security context unavailable"}`, http.StatusServiceUnavailable)
+			return
 		}
 
 		if state.policy.Audit.SignReports && privKey != nil {
@@ -356,6 +387,8 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 			http.Error(w, `{"error":"invalid or expired session binding"}`, http.StatusUnauthorized)
 			return
 		}
+		evaluationMu.Lock()
+		defer evaluationMu.Unlock()
 
 		policyTxnMu.RLock()
 		defer policyTxnMu.RUnlock()
@@ -368,6 +401,7 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 			return
 		}
 		for index, req := range reqs {
+			req.taintContext = principalTaintContext(authenticatedIdentity(r))
 			d := state.engine.Evaluate(req, taintState)
 			metricEvals.Add(1)
 			countDecision(d.Action)
@@ -379,6 +413,10 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 				return
 			}
 			decisions = append(decisions, d)
+			if !reserveDecisionTaint(taintState, authenticatedIdentity(r), d) {
+				http.Error(w, `{"error":"security context unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
 			if state.policy.Audit.SignReports {
 				receipt, err := auditLog.SignReceipt(d, req, auditEntry, ReceiptOptions{
 					Audience: state.policy.Audit.ReceiptAudience, PolicyDigest: state.digest,
@@ -578,16 +616,7 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 			if !requireAdmin(w, r) {
 				return
 			}
-			policyTxnMu.RLock()
-			defer policyTxnMu.RUnlock()
-			state := runtime.Load()
-			if _, err := auditLog.RecordContext("taint-cleared", nil, nil, "session="+auditFingerprint(sessionID), requestAuditContext(r, state.digest)); err != nil {
-				http.Error(w, `{"error":"audit service unavailable"}`, http.StatusServiceUnavailable)
-				return
-			}
-			taintState.Clear(sessionID)
-			w.Header().Set("Content-Type", "application/json")
-			writeJSONResponse(w, map[string]string{"status": "cleared"})
+			http.Error(w, `{"error":"taint is monotonic; provision a distinct trusted identity for a new security context"}`, http.StatusConflict)
 			return
 		}
 
@@ -598,10 +627,11 @@ func newMCPFirewallMux(dependencies mcpHTTPDependencies) *http.ServeMux {
 		if !requireRole(w, r, roleObserver) {
 			return
 		}
-		entries := taintState.Entries(sessionID)
+		entries := taintState.Entries(principalTaintContext(authenticatedIdentity(r)))
 		w.Header().Set("Content-Type", "application/json")
 		writeJSONResponse(w, map[string]interface{}{
 			"session_id": sessionID,
+			"scope":      "credential-identity",
 			"taint":      entries,
 		})
 	})
@@ -952,9 +982,11 @@ func decodeStrictReader(reader io.Reader, dst any, limit int64) error {
 func sanitizeRequestForAudit(req EvalRequest) EvalRequest {
 	clean := req
 	clean.SessionToken = ""
-	clean.Server = sanitizeAuditText(clean.Server)
-	clean.Method = sanitizeAuditText(clean.Method)
-	clean.Tool = sanitizeAuditText(clean.Tool)
+	clean.Server = auditFingerprint(clean.Server)
+	if !contains([]string{"tools/call", "tools/list", "resources/read", "resources/list", "prompts/list"}, clean.Method) {
+		clean.Method = "invalid"
+	}
+	clean.Tool = auditFingerprint(clean.Tool)
 	if clean.ServerFingerprint != "" {
 		clean.ServerFingerprint = fmt.Sprintf("[redacted len=%d sha256=%s]", len(clean.ServerFingerprint), auditFingerprint(clean.ServerFingerprint))
 	}
@@ -977,9 +1009,9 @@ func sanitizeRequestForAudit(req EvalRequest) EvalRequest {
 			keys = keys[:128]
 		}
 		clean.Arguments = make(map[string]string, len(keys))
-		for _, key := range keys {
+		for index, key := range keys {
 			value := req.Arguments[key]
-			clean.Arguments[sanitizeAuditText(key)] = fmt.Sprintf("[redacted len=%d sha256=%s]", len(value), auditFingerprint(value))
+			clean.Arguments[fmt.Sprintf("argument_%d", index)] = fmt.Sprintf("[redacted len=%d]", len(value))
 		}
 	}
 	return clean
@@ -988,33 +1020,25 @@ func sanitizeRequestForAudit(req EvalRequest) EvalRequest {
 func sanitizeDecisionForAudit(decision Decision) Decision {
 	clean := decision
 	clean.Action = sanitizeAuditText(clean.Action)
-	clean.Server = sanitizeAuditText(clean.Server)
-	clean.Tool = sanitizeAuditText(clean.Tool)
+	clean.Server = auditFingerprint(clean.Server)
+	clean.Tool = auditFingerprint(clean.Tool)
 	if clean.Resource != "" {
 		clean.Resource = fmt.Sprintf("[redacted len=%d]", len(clean.Resource))
 	}
-	clean.Rule = sanitizeAuditText(clean.Rule)
-	clean.Reason = sanitizeAuditText(clean.Reason)
+	clean.Rule = auditFingerprint(clean.Rule)
+	clean.Reason = ""
 	if clean.SessionID != "" {
 		clean.SessionID = auditFingerprint(clean.SessionID)
 	}
 	if clean.RequestID != "" {
 		clean.RequestID = auditFingerprint(clean.RequestID)
 	}
-	clean.Evidence = sanitizeAuditStrings(clean.Evidence, 128)
-	clean.TaintApplied = sanitizeAuditStrings(clean.TaintApplied, 128)
-	clean.TaintActive = sanitizeAuditStrings(clean.TaintActive, 128)
-	if len(clean.RedactedArgs) > 0 {
-		clean.RedactedArgs = make(map[string]string, len(decision.RedactedArgs))
-		count := 0
-		for key, value := range decision.RedactedArgs {
-			if count == 128 {
-				break
-			}
-			clean.RedactedArgs[sanitizeAuditText(key)] = fmt.Sprintf("[redacted len=%d sha256=%s]", len(value), auditFingerprint(value))
-			count++
-		}
-	}
+	clean.Evidence = nil
+	// Labels come from validated administrator policy, never from request data.
+	// Keep their exact identity so restart recovery enforces the same rule.
+	clean.TaintApplied = append([]string(nil), decision.TaintApplied...)
+	clean.TaintActive = append([]string(nil), decision.TaintActive...)
+	clean.RedactedArgs = nil
 	return clean
 }
 
@@ -1108,7 +1132,14 @@ func completeExecution(receipt DecisionReceipt, sessionToken string, success boo
 		receipt.Decision.Action != "allow" || !auditLog.ContainsDecision(receipt.AuditSequence, receipt.AuditHash) {
 		return nil, errCompletionReceipt
 	}
-	if ok, _ := sessions.Check(receipt.Decision.SessionID, receipt.Decision.Server, sessionToken); !ok {
+	actor := ""
+	if len(actors) > 0 {
+		actor = actors[0]
+	}
+	// Version 2 receipts carry a signed binding-token digest and identity, so a
+	// legitimate completion can survive a daemon restart without resurrecting an
+	// execution capability. The consumed-nonce journal still rejects replay.
+	if subtle.ConstantTimeCompare([]byte(receipt.SessionTokenHash), []byte(receiptReplayKey(sessionToken))) != 1 || receipt.Identity != actor {
 		return nil, errCompletionSession
 	}
 	reservation, err := verifier.ReserveForPolicy(receipt, policyDigest)
@@ -1123,7 +1154,11 @@ func completeExecution(receipt DecisionReceipt, sessionToken string, success boo
 	applied := []string(nil)
 	if success {
 		for _, label := range receipt.Decision.TaintApplied {
-			taintState.Add(receipt.Decision.SessionID, label, receipt.Decision.Server+"/"+receipt.Decision.Tool)
+			contextID := principalTaintContext(actor)
+			if actor == "" {
+				contextID = receipt.Decision.SessionID
+			}
+			taintState.Add(contextID, label, receipt.Decision.Server+"/"+receipt.Decision.Tool)
 			applied = append(applied, label)
 		}
 	}

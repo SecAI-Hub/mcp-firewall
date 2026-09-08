@@ -56,22 +56,24 @@ type AuditReceiptUse struct {
 
 // DecisionReceipt is a signed proof of a firewall decision.
 type DecisionReceipt struct {
-	Version       int      `json:"version"`
-	Decision      Decision `json:"decision"`
-	RequestDigest string   `json:"request_digest"`
-	IssuedAt      string   `json:"issued_at"`
-	ExpiresAt     string   `json:"expires_at"`
-	Nonce         string   `json:"nonce"`
-	Audience      string   `json:"audience"`
-	KeyID         string   `json:"key_id"`
-	PolicyDigest  string   `json:"policy_digest"`
-	AuditSequence int64    `json:"audit_sequence"`
-	AuditHash     string   `json:"audit_hash"`
-	BatchID       string   `json:"batch_id,omitempty"`
-	BatchIndex    int      `json:"batch_index"`
-	BatchSize     int      `json:"batch_size"`
-	Hash          string   `json:"hash"`
-	Signature     string   `json:"signature"`
+	Version          int      `json:"version"`
+	Identity         string   `json:"identity,omitempty"`
+	SessionTokenHash string   `json:"session_token_hash"`
+	Decision         Decision `json:"decision"`
+	RequestDigest    string   `json:"request_digest"`
+	IssuedAt         string   `json:"issued_at"`
+	ExpiresAt        string   `json:"expires_at"`
+	Nonce            string   `json:"nonce"`
+	Audience         string   `json:"audience"`
+	KeyID            string   `json:"key_id"`
+	PolicyDigest     string   `json:"policy_digest"`
+	AuditSequence    int64    `json:"audit_sequence"`
+	AuditHash        string   `json:"audit_hash"`
+	BatchID          string   `json:"batch_id,omitempty"`
+	BatchIndex       int      `json:"batch_index"`
+	BatchSize        int      `json:"batch_size"`
+	Hash             string   `json:"hash"`
+	Signature        string   `json:"signature"`
 }
 
 type ReceiptOptions struct {
@@ -116,16 +118,23 @@ type ReceiptReservation struct {
 
 // AuditLog provides tamper-evident, hash-chained audit logging.
 type AuditLog struct {
-	mu       sync.Mutex
-	file     *os.File
-	seq      int64
-	prevHash string
-	privKey  ed25519.PrivateKey
-	entries  []AuditEntry // in-memory for queries
-	maxMem   int
-	writeErr error
-	path     string
-	consumed map[string]time.Time
+	mu        sync.Mutex
+	file      *os.File
+	seq       int64
+	prevHash  string
+	privKey   ed25519.PrivateKey
+	entries   []AuditEntry // in-memory for queries
+	maxMem    int
+	writeErr  error
+	path      string
+	consumed  map[string]time.Time
+	decisions map[int64]decisionEvidence
+	taints    map[string]map[string]bool
+}
+
+type decisionEvidence struct {
+	hash    string
+	expires time.Time
 }
 
 // NewAuditLog creates an audit log writer.
@@ -135,10 +144,12 @@ func NewAuditLog(path string, privKey ed25519.PrivateKey, maxMem int) (*AuditLog
 	}
 
 	al := &AuditLog{
-		prevHash: "genesis",
-		privKey:  privKey,
-		maxMem:   maxMem,
-		consumed: make(map[string]time.Time),
+		prevHash:  "genesis",
+		privKey:   privKey,
+		maxMem:    maxMem,
+		consumed:  make(map[string]time.Time),
+		decisions: make(map[int64]decisionEvidence),
+		taints:    make(map[string]map[string]bool),
 	}
 
 	if path != "" {
@@ -146,7 +157,7 @@ func NewAuditLog(path string, privKey ed25519.PrivateKey, maxMem int) (*AuditLog
 		if err != nil {
 			return nil, fmt.Errorf("open audit log: %w", err)
 		}
-		entries, seq, prevHash, consumed, err := scanAuditEntriesFromFile(f, maxMem)
+		entries, seq, prevHash, consumed, err := scanAuditEntriesFromFile(f, maxMem, al.indexEntry)
 		if err != nil {
 			_ = f.Close()
 			return nil, fmt.Errorf("resume audit log: %w", err)
@@ -236,11 +247,16 @@ func (al *AuditLog) record(event string, decision *Decision, request *EvalReques
 		NewPolicyDigest: context.NewPolicyDigest,
 		Decision:        decCopy,
 		Request:         reqCopy,
-		Detail:          sanitizeAuditText(detail),
+		Detail:          "", // Free-form messages can contain arbitrary private payloads.
 		ReceiptUse:      receiptUse,
 	}
 
 	entry.Hash = computeAuditHash(entry)
+	// Admission to bounded recovery indexes must succeed before the durable
+	// append and before any actionable receipt can be issued.
+	if err := al.checkIndexCapacity(entry); err != nil {
+		return AuditEntry{}, err
+	}
 
 	if al.file != nil {
 		line, err := json.Marshal(entry)
@@ -277,6 +293,9 @@ func (al *AuditLog) record(event string, decision *Decision, request *EvalReques
 	al.prevHash = entry.Hash
 
 	al.entries = append(al.entries, entry)
+	if err := al.indexEntry(entry); err != nil {
+		al.writeErr = err
+	}
 	if receiptUse != nil {
 		if expiry, err := time.Parse(time.RFC3339Nano, receiptUse.ExpiresAt); err == nil {
 			al.consumed[receiptUse.NonceHash] = expiry
@@ -344,6 +363,10 @@ func (al *AuditLog) SignReceipt(decision Decision, request EvalRequest, auditEnt
 	if options.BatchSize > 1 && options.BatchID == "" {
 		return DecisionReceipt{}, fmt.Errorf("batch receipts require a batch ID")
 	}
+	issued, err := time.Parse(time.RFC3339Nano, auditEntry.Timestamp)
+	if err != nil || time.Since(issued) > time.Minute || !al.ContainsDecision(auditEntry.Sequence, auditEntry.Hash) {
+		return DecisionReceipt{}, fmt.Errorf("receipt requires a recent durable decision")
+	}
 	nonceBytes := make([]byte, 32)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return DecisionReceipt{}, fmt.Errorf("generate receipt nonce: %w", err)
@@ -355,20 +378,22 @@ func (al *AuditLog) SignReceipt(decision Decision, request EvalRequest, auditEnt
 	}
 	publicKey := al.privKey.Public().(ed25519.PublicKey)
 	receipt := DecisionReceipt{
-		Version:       1,
-		Decision:      decision,
-		RequestDigest: requestDigest,
-		IssuedAt:      now.Format(time.RFC3339Nano),
-		ExpiresAt:     now.Add(options.TTL).Format(time.RFC3339Nano),
-		Nonce:         base64.RawURLEncoding.EncodeToString(nonceBytes),
-		Audience:      options.Audience,
-		KeyID:         receiptKeyID(publicKey),
-		PolicyDigest:  options.PolicyDigest,
-		AuditSequence: auditEntry.Sequence,
-		AuditHash:     auditEntry.Hash,
-		BatchID:       options.BatchID,
-		BatchIndex:    options.BatchIndex,
-		BatchSize:     options.BatchSize,
+		Version:          2,
+		Identity:         auditEntry.Identity,
+		SessionTokenHash: receiptReplayKey(request.SessionToken),
+		Decision:         decision,
+		RequestDigest:    requestDigest,
+		IssuedAt:         now.Format(time.RFC3339Nano),
+		ExpiresAt:        now.Add(options.TTL).Format(time.RFC3339Nano),
+		Nonce:            base64.RawURLEncoding.EncodeToString(nonceBytes),
+		Audience:         options.Audience,
+		KeyID:            receiptKeyID(publicKey),
+		PolicyDigest:     options.PolicyDigest,
+		AuditSequence:    auditEntry.Sequence,
+		AuditHash:        auditEntry.Hash,
+		BatchID:          options.BatchID,
+		BatchIndex:       options.BatchIndex,
+		BatchSize:        options.BatchSize,
 	}
 	h, err := receiptHash(receipt)
 	if err != nil {
@@ -397,7 +422,9 @@ func ComputeRequestDigest(request EvalRequest) (string, error) {
 // VerifyReceipt checks cryptographic and temporal validity. Use ReceiptVerifier
 // in execution paths to additionally enforce audience, policy, and one-time use.
 func VerifyReceipt(receipt DecisionReceipt, pubKey ed25519.PublicKey) bool {
-	if len(pubKey) != ed25519.PublicKeySize || receipt.Version != 1 ||
+	if len(pubKey) != ed25519.PublicKeySize || receipt.Version != 2 ||
+		!validPrefixedSHA256(receipt.SessionTokenHash) ||
+		(receipt.Identity != "" && !credentialIdentityPattern.MatchString(receipt.Identity)) ||
 		receipt.KeyID != receiptKeyID(pubKey) || receipt.Audience == "" ||
 		receipt.PolicyDigest == "" || receipt.AuditSequence <= 0 ||
 		len(receipt.AuditHash) != 64 || receipt.BatchSize < 1 || receipt.BatchSize > 100 ||
@@ -533,7 +560,7 @@ func receiptHash(receipt DecisionReceipt) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return sha256.Sum256(append([]byte("mcp-firewall/decision-receipt/v1\x00"), data...)), nil
+	return sha256.Sum256(append([]byte("mcp-firewall/decision-receipt/v2\x00"), data...)), nil
 }
 
 func receiptKeyID(publicKey ed25519.PublicKey) string {
@@ -654,6 +681,10 @@ func openAuditFile(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("audit log already has a writer: %w", err)
+	}
 	return f, nil
 }
 
@@ -662,7 +693,7 @@ func loadAuditEntriesFromFile(f *os.File, maxMem int) ([]AuditEntry, int64, stri
 	return entries, sequence, previous, err
 }
 
-func scanAuditEntriesFromFile(f *os.File, maxMem int) ([]AuditEntry, int64, string, map[string]time.Time, error) {
+func scanAuditEntriesFromFile(f *os.File, maxMem int, visitors ...func(AuditEntry) error) ([]AuditEntry, int64, string, map[string]time.Time, error) {
 	consumed := make(map[string]time.Time)
 	info, err := f.Stat()
 	if err != nil {
@@ -728,6 +759,11 @@ func scanAuditEntriesFromFile(f *os.File, maxMem int) ([]AuditEntry, int64, stri
 		}
 		sequence = entry.Sequence
 		previous = entry.Hash
+		for _, visit := range visitors {
+			if err := visit(entry); err != nil {
+				return nil, sequence, previous, nil, err
+			}
+		}
 		retained = append(retained, entry)
 		if len(retained) > maxMem {
 			retained = retained[len(retained)-maxMem:]
@@ -778,12 +814,8 @@ func (al *AuditLog) validateLiveFileLocked(pending int64) error {
 func (al *AuditLog) ContainsDecision(sequence int64, hash string) bool {
 	al.mu.Lock()
 	defer al.mu.Unlock()
-	for _, entry := range al.entries {
-		if entry.Sequence == sequence && subtle.ConstantTimeCompare([]byte(entry.Hash), []byte(hash)) == 1 && entry.Decision != nil {
-			return true
-		}
-	}
-	return false
+	entry, ok := al.decisions[sequence]
+	return ok && time.Now().Before(entry.expires) && subtle.ConstantTimeCompare([]byte(entry.hash), []byte(hash)) == 1
 }
 
 func (al *AuditLog) ConsumedReceipts() map[string]time.Time {
